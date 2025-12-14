@@ -215,7 +215,7 @@ def apply_custom_css(accent_color="#d32f2f"):
                
                return {
                     "openai_api_key": openai_api_key,
-                    "theme_color": theme_color
+                    "theme_color": theme_color  
                }
 
 def role_selection_section(role_requirements):
