@@ -139,27 +139,46 @@ if 'resume_agent' not in st.session_state:
     st.session_state.resume_agent = None
 
 if 'resume_analyzed' not in st.session_state:
-    st.session_state.resume_analyzed = None
+    st.session_state.resume_analyzed = False
 
 if 'analysis_results' not in st.session_state:
     st.session_state.analysis_results = None
 
-# Assuming 'st' is imported (e.g., import streamlit as st)
-# and ResumeAnalysisAgent is a defined class
 
 def setup_agent(config):
     """Set up the resume analysis agent with the provided configuration"""
-    # Check for API key presence
-    if not config["openai_api_key"]:
+    model_type = config["model_type"]
+    
+    # Check for appropriate API key based on model type
+    if model_type == "groq" and not config["groq_api_key"]:
+        st.error("⚠️ Please enter your Groq API Key in the sidebar.")
+        return None
+    elif model_type == "gemini" and not config["gemini_api_key"]:
+        st.error("⚠️ Please enter your Google Gemini API Key in the sidebar.")
+        return None
+    elif model_type == "openai" and not config["openai_api_key"]:
         st.error("⚠️ Please enter your OpenAI API Key in the sidebar.")
         return None
-
-    # Initialize or update the agent with the API key
-    if st.session_state.resume_agent is None:
-        st.session_state.resume_agent = ResumeAnalysisAgent(api_key=config["openai_api_key"])
+    
+    # Get the appropriate API key
+    api_key = None
+    if model_type == "groq":
+        api_key = config["groq_api_key"]
+    elif model_type == "gemini":
+        api_key = config["gemini_api_key"]
+    elif model_type == "openai":
+        api_key = config["openai_api_key"]
+    
+    # Initialize or update the agent
+    if st.session_state.resume_agent is None or st.session_state.get('current_model_type') != model_type:
+        st.session_state.resume_agent = ResumeAnalysisAgent(
+            api_key=api_key, 
+            model_type=model_type
+        )
+        st.session_state.current_model_type = model_type
     else:
         # Update the existing agent's API key
-        st.session_state.resume_agent.api_key = config["openai_api_key"]
+        st.session_state.resume_agent.api_key = api_key
 
     return st.session_state.resume_agent
 
@@ -175,7 +194,6 @@ def analyze_resume(agent, resume_file, role, custom_jd):
             if custom_jd:
                 result = agent.analyze_resume(resume_file, custom_jd=custom_jd)
             else:
-                
                 result = agent.analyze_resume(
                     resume_file, 
                     role_requirements=ROLE_REQUIREMENTS[role]
@@ -183,10 +201,12 @@ def analyze_resume(agent, resume_file, role, custom_jd):
         
         st.session_state.resume_analyzed = True
         st.session_state.analysis_results = result
+        st.success("✅ Resume analyzed successfully!")
         return result
     except Exception as e:
         st.error(f"❌ An error occurred during analysis: {e}")
         return None
+
 
 def ask_question(agent, question):
     """Ask a question about the resume"""
@@ -207,8 +227,9 @@ def generate_interview_questions(agent, question_types, difficulty, num_question
     except Exception as e:
         st.error(f"❌ Error generating questions: {e}")
         return []
-    
-def impore_resume(agent, improvement_areas, target_role):
+
+
+def improve_resume(agent, improvement_areas, target_role):
     """Generate resume improvement suggestions"""  
     try:
         with st.spinner("Analyzing and generating improvements..."):
@@ -216,6 +237,7 @@ def impore_resume(agent, improvement_areas, target_role):
     except Exception as e:
         st.error(f"❌ Error generating improvements: {e}")
         return {}
+
 
 def get_improved_resume(agent, target_role, highlight_skills):
     """Get an improved version of the resume"""
@@ -234,9 +256,10 @@ def cleanup():
 
 atexit.register(cleanup)
 
+
 def main():
     # Setup page UI
-    ui.setup_page()
+    ui.setup_pg()
     ui.display_header()
 
     # Set up sidebar and get configuration
@@ -248,7 +271,7 @@ def main():
     # Create tabs for different functionalities
     tabs = ui.create_tabs()
 
-    # Tab 1: Resume Analysis (start of the tab logic)
+    # Tab 1: Resume Analysis
     with tabs[0]:
         role, custom_jd = ui.role_selection_section(ROLE_REQUIREMENTS)
         uploaded_resume = ui.resume_upload_section()
@@ -259,56 +282,55 @@ def main():
             if st.button("🔎 Analyze Resume", type="primary"):
                 # Check prerequisites and trigger analysis
                 if agent and uploaded_resume:
-                    # Just store the result, don't display it here
                     analyze_resume(agent, uploaded_resume, role, custom_jd)
 
         # Display analysis result (only once)
-        if st.session_state.analysis_result:
+        if st.session_state.analysis_results:
             ui.display_analysis_results(st.session_state.analysis_results)
 
+    # Tab 2: Resume Q&A
     with tabs[1]:
-    # We need to ensure the agent and resume are available
         if st.session_state.resume_analyzed and st.session_state.resume_agent:
             ui.resume_qa_section(
-            has_resume=True, # Explicitly set to True since we checked above
-            ask_question_func=lambda q: ask_question(st.session_state.resume_agent, q)
-        )
+                has_resume=True,
+                ask_question_func=lambda q: ask_question(st.session_state.resume_agent, q)
+            )
         else:
-            st.warning("Please upload and analyze a resume first in the 'Resume Analysis' tab.")
+            st.warning("⚠️ Please upload and analyze a resume first in the 'Resume Analysis' tab.")
 
-# Tab 3: Interview Questions
+    # Tab 3: Interview Questions
     with tabs[2]: 
         if st.session_state.resume_analyzed and st.session_state.resume_agent:
             ui.interview_questions_section(
-            has_resume=True, # Explicitly set to True since we checked above
-            generate_questions_func=lambda types, diff, num: 
-            generate_interview_questions(st.session_state.resume_agent, types, diff, num)
-        )
+                has_resume=True,
+                generate_questions_func=lambda types, diff, num: 
+                    generate_interview_questions(st.session_state.resume_agent, types, diff, num)
+            )
         else:
-            st.warning("Please upload and analyze a resume first in the 'Resume Analysis' tab.")
+            st.warning("⚠️ Please upload and analyze a resume first in the 'Resume Analysis' tab.")
 
-# Tab 4: Resume Improvement
+    # Tab 4: Resume Improvement
     with tabs[3]:
         if st.session_state.resume_analyzed and st.session_state.resume_agent:
             ui.resume_improvement_section(       
-                has_resume=True, # Explicitly set to True since we checked above
-                impore_resume_func=lambda areas, role: 
-                impore_resume(st.session_state.resume_agent, areas, role)
+                has_resume=True,
+                improve_resume_func=lambda areas, role: 
+                    improve_resume(st.session_state.resume_agent, areas, role)
             )
         else:
-            st.warning("Please upload and analyze a resume first in the 'Resume Analysis' tab.")    
+            st.warning("⚠️ Please upload and analyze a resume first in the 'Resume Analysis' tab.")    
 
+    # Tab 5: Improved Resume
     with tabs[4]: 
         if st.session_state.resume_analyzed and st.session_state.resume_agent:
-                ui.improved_resume_section(
-                    has_resume=True,
-                    get_improved_resume_func=lambda role, skills: get_improved_resume
-                    (st.session_state.resume_agent, role, skills)
-                )
-        
+            ui.improved_resume_section(
+                has_resume=True,
+                get_improved_resume_func=lambda role, skills: 
+                    get_improved_resume(st.session_state.resume_agent, role, skills)
+            )
         else:
-            st.warning("Please upload and analyze a resume first in the 'Resume Analysis' tab.")
+            st.warning("⚠️ Please upload and analyze a resume first in the 'Resume Analysis' tab.")
+
 
 if __name__ == "__main__":
-    main()       
-                
+    main()

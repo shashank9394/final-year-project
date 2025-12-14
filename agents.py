@@ -5,31 +5,117 @@ import io
 import os
 import json
 from typing import List, Dict, Any, Union
-
-# libraries for multi-agent operation
-from langchain.embeddings import OpenAIEmbeddings
-from langchain.chat_models import ChatOpenAI
-from langchain_community.vectorstores import FAISS
-from langchain_community.chains import RetrievalQA
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-# stage 1 - core analysis wrapper 
+# Import all model libraries
+from groq import Groq  # For Groq API
+import google.generativeai as genai  # For Gemini
+from openai import OpenAI  # For OpenAI
+
+
+class ModelProvider:
+    """Base class for model providers"""
+    def generate(self, prompt: str) -> str:
+        raise NotImplementedError
+
+
+class GroqProvider(ModelProvider):
+    """Groq API Provider"""
+    def __init__(self, api_key: str):
+        self.client = Groq(api_key=api_key)
+        self.model = "llama-3.3-70b-versatile"  # Fast and capable model
+    
+    def generate(self, prompt: str) -> str:
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "You are a helpful AI assistant specialized in resume analysis and career guidance."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.7,
+                max_tokens=2048
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            raise Exception(f"Groq API error: {str(e)}")
+
+
+class GeminiProvider(ModelProvider):
+    """Gemini API Provider"""
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        genai.configure(api_key=api_key)
+        self.model = genai.GenerativeModel('gemini-2.0-flash-exp')
+    
+    def generate(self, prompt: str) -> str:
+        try:
+            response = self.model.generate_content(prompt)
+            return response.text
+        except Exception as e:
+            raise Exception(f"Gemini API error: {str(e)}")
+
+
+class OpenAIProvider(ModelProvider):
+    """OpenAI API Provider"""
+    def __init__(self, api_key: str):
+        self.client = OpenAI(api_key=api_key)
+        self.model = "gpt-4o-mini"
+    
+    def generate(self, prompt: str) -> str:
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "You are a helpful AI assistant specialized in resume analysis and career guidance."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.7
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            raise Exception(f"OpenAI API error: {str(e)}")
+
+
 class ResumeAnalysisAgent:
-    def __init__(self, api_key, cutoff_score=75):
-        self.api_key = api_key #integrating Openai LLMs 
+    def __init__(self, api_key, model_type="groq", cutoff_score=75):
+        """
+        Initialize the Resume Analysis Agent with multi-model support
         
+        Args:
+            api_key: API key for the selected model
+            model_type: Type of model to use ("groq", "gemini", or "openai")
+            cutoff_score: Minimum score for resume selection
+        """
+        self.api_key = api_key
+        self.model_type = model_type.lower()
         self.cutoff_score = cutoff_score
+        
+        # Initialize the appropriate model provider
+        if self.model_type == "groq":
+            self.provider = GroqProvider(api_key)
+        elif self.model_type == "gemini":
+            self.provider = GeminiProvider(api_key)
+        elif self.model_type == "openai":
+            self.provider = OpenAIProvider(api_key)
+        else:
+            raise ValueError(f"Unsupported model type: {model_type}. Choose from 'groq', 'gemini', or 'openai'")
+        
         self.resume_text = None
-        self.rag_vectorstore = None
         self.analysis_result = None
         self.jd_text = None
         self.extracted_skills = None
         self.resume_weaknesses = []
         self.resume_strengths = []
         self.improvement_suggestions = {}
+        
+        # Simple vectorizer for similarity search
+        self.vectorizer = TfidfVectorizer(max_features=1000)
+        self.resume_chunks = []
 
-    # stage 1 - resure parcer agent
     def extract_text_from_pdf(self, pdf_file):
         """Extract text from a PDF file"""   
         try:
@@ -74,65 +160,99 @@ class ResumeAnalysisAgent:
         else:
             print(f"Unsupported file extension: {file_extension}")
             return ""
+    
+    def chunk_text(self, text, chunk_size=1000, overlap=200):
+        """Split text into chunks for better processing"""
+        chunks = []
+        start = 0
+        text_length = len(text)
         
-    # stage 1 - storing data for ai processing
-    def create_vector_store(self, text):
-        """Create a vector store for RAG"""
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=200,
-            length_function=len
-        )
-        chunks = text_splitter.split_text(text)
-        embeddings = OpenAIEmbeddings(openai_api_key=self.api_key)
-        vectorstore = FAISS.from_texts(chunks, embeddings)
-        return vectorstore
+        while start < text_length:
+            end = start + chunk_size
+            chunk = text[start:end]
+            chunks.append(chunk)
+            start += chunk_size - overlap
+            
+        return chunks
+    
+    def find_relevant_context(self, query, top_k=3):
+        """Find relevant chunks from resume for a query"""
+        if not self.resume_chunks:
+            return self.resume_text[:2000]
+        
+        try:
+            # Create query vector
+            all_texts = self.resume_chunks + [query]
+            tfidf_matrix = self.vectorizer.fit_transform(all_texts)
+            
+            # Calculate similarity
+            query_vector = tfidf_matrix[-1]
+            chunk_vectors = tfidf_matrix[:-1]
+            similarities = cosine_similarity(query_vector, chunk_vectors)[0]
+            
+            # Get top k chunks
+            top_indices = np.argsort(similarities)[-top_k:][::-1]
+            relevant_chunks = [self.resume_chunks[i] for i in top_indices]
+            
+            return "\n\n".join(relevant_chunks)
+        except:
+            return self.resume_text[:2000]
 
-    # stage 1 - strengths and weakness analyzer
-    def analyze_skill(self, qa_chain, skill):
-        """Analyze a skill in the resume"""
+    def analyze_skill(self, skill):
+        """Analyze a skill in the resume using the selected model"""
+        try:
+            context = self.find_relevant_context(skill)
+            
+            prompt = f"""Based on this resume excerpt, rate how well the candidate demonstrates the skill "{skill}" on a scale of 0 to 10.
 
-        query = f"On a scale of 0 to 10, how well does the resume demonstrate the skill: {skill}? Provide a score and brief explanation."
-        response = qa_chain.run(query)
-        match = re.search(r"(\d{1,2})", response)
-        score = int(match.group(1)) if match else 0
+Resume Excerpt:
+{context}
 
-        reasoning = response.split('.', 1)[1].strip() if '.' in response and len(response.split('.', 1)) > 1 else ""
-        return skill, min(score, 10), reasoning
+Provide your response in this exact format:
+Score: [number from 0-10]
+Reasoning: [brief explanation]
+"""
+            
+            answer = self.provider.generate(prompt)
+            
+            match = re.search(r"Score:\s*(\d{1,2})", answer)
+            score = int(match.group(1)) if match else 0
+            
+            reasoning_match = re.search(r"Reasoning:\s*(.+)", answer, re.DOTALL)
+            reasoning = reasoning_match.group(1).strip() if reasoning_match else ""
+            
+            return skill, min(score, 10), reasoning
+        except Exception as e:
+            print(f"Error analyzing skill {skill}: {e}")
+            return skill, 0, "Error analyzing skill"
     
     def analyze_resume_weaknesses(self):
-        """Analyze resume weaknesses in the resume based on missing skills"""
-        if not self.rag_vectorstore or not self.extracted_skills or not self.analysis_result:
+        """Analyze resume weaknesses based on missing skills"""
+        if not self.extracted_skills or not self.analysis_result:
             return []
 
         weaknesses = []
 
         for skill in self.analysis_result.get("missing_skills", []):
-            llm = ChatOpenAI(model="gpt-4o", api_key=self.api_key)
-            prompt = f"""Analyze why the resume is weak in demonstrating proficiency in "{skill}".
+            prompt = f"""Analyze why this resume is weak in demonstrating proficiency in "{skill}".
 
-            For your analysis, consider the following:
-            1. What's missing in the resume regarding this skill?
-            2. How could the candidate improve their resume to better demonstrate this skill?
-            3. What specific action items would make this skill stand out?
+Resume Content:
+{self.resume_text[:3000]}...
 
-            Resume Content:
-            {self.resume_text[:3000]}...
-
-            Provide your response in JSON format:
-            {{
-            "weakness": "A concise description of what is missing or problematic (1-2 sentences)",
-            "improvement_suggestions": ["Specific suggestion 1", "Specific suggestion 2", "Specific suggestion 3"],
-            "example_addition": "A specific bullet point that could be added to showcase this skill"
-            }}
-
-            Return only valid JSON, no other text.
-            """
-
-            response = llm.invoke(prompt)
-            weakness_content = response.content.strip()
+Provide your analysis in this JSON format (no markdown, just pure JSON):
+{{
+"weakness": "A concise description of what is missing or problematic (1-2 sentences)",
+"improvement_suggestions": ["Specific suggestion 1", "Specific suggestion 2", "Specific suggestion 3"],
+"example_addition": "A specific bullet point that could be added to showcase this skill"
+}}
+"""
 
             try:
+                weakness_content = self.provider.generate(prompt).strip()
+                
+                # Remove markdown code blocks if present
+                weakness_content = re.sub(r'```json\s*|\s*```', '', weakness_content)
+                
                 weakness_data = json.loads(weakness_content)
                 weakness_detail = {
                     "skill": skill,
@@ -148,32 +268,31 @@ class ResumeAnalysisAgent:
                     "suggestions": weakness_data.get("improvement_suggestions", []),
                     "example": weakness_data.get("example_addition", "")
                 }
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as e:
+                print(f"JSON decode error for skill {skill}: {e}")
                 weaknesses.append({
                     "skill": skill,
                     "score": self.analysis_result.get("skill_scores", {}).get(skill, 0),
-                    "detail": weakness_content[:200]    
+                    "detail": "Unable to analyze weakness"
                 })
+            except Exception as e:
+                print(f"Error analyzing weakness for skill {skill}: {e}")
         
         self.resume_weaknesses = weaknesses
-        return weaknesses        
+        return weaknesses
 
-    # stage 1 - matching skills with jobs description
     def extract_skills_from_jd(self, jd_text):
         """Extract skills from a job description"""
         try:
-            llm = ChatOpenAI(model="gpt-4o", api_key=self.api_key)
-            prompt = f"""
-            Extract a comprehensive list of technical skills, technologies, and 
-            competencies required from this job description.
-            Format the output as a Python list of strings. Only include the list,
-            nothing else.
+            prompt = f"""Extract a comprehensive list of technical skills, technologies, and competencies required from this job description.
 
-            Job Description: 
-            {jd_text}
-            """
-            response = llm.invoke(prompt)
-            skills_text = response.content
+Job Description: 
+{jd_text}
+
+Return ONLY a Python list of strings, nothing else. Example: ["Python", "Machine Learning", "SQL"]
+"""
+            
+            skills_text = self.provider.generate(prompt)
 
             match = re.search(r'\[(.*?)\]', skills_text, re.DOTALL)
             if match:
@@ -207,21 +326,14 @@ class ResumeAnalysisAgent:
         
     def semantic_skill_analysis(self, resume_text, skills):
         """Analyze skills semantically"""
-        vectorstore = self.create_vector_store(resume_text) 
-        retriever = vectorstore.as_retriever()
-        qa_chain = RetrievalQA.from_chain_type(
-            llm=ChatOpenAI(model="gpt-4o", api_key=self.api_key),
-            retriever=retriever,
-            return_source_documents=False
-        )
-        
         skill_scores = {}
         skill_reasoning = {}
         missing_skills = []
         total_score = 0
 
+        # Process skills in parallel
         with ThreadPoolExecutor(max_workers=5) as executor:
-            results = list(executor.map(lambda skill: self.analyze_skill(qa_chain, skill), skills))
+            results = list(executor.map(self.analyze_skill, skills))
 
         for skill, score, reasoning in results:
             skill_scores[skill] = score
@@ -253,122 +365,109 @@ class ResumeAnalysisAgent:
     def analyze_resume(self, resume_file, role_requirements=None, custom_jd=None):
         """Analyze a resume against role requirements or a custom JD"""
         self.resume_text = self.extract_text_from_file(resume_file)
+        
+        # Chunk the resume for better processing
+        self.resume_chunks = self.chunk_text(self.resume_text)
 
         with tempfile.NamedTemporaryFile(delete=False, suffix='.txt', mode='w',
             encoding='utf-8') as tmp:
             tmp.write(self.resume_text)
             self.resume_file_path = tmp.name
 
-        self.rag_vectorstore = self.create_vector_store(self.resume_text)
-
         if custom_jd:
             self.jd_text = self.extract_text_from_file(custom_jd)
             self.extracted_skills = self.extract_skills_from_jd(self.jd_text)
-
-            self.analysis_result = self.semantic_skill_analysis(self.resume_text,
-            self.extracted_skills)
+            self.analysis_result = self.semantic_skill_analysis(self.resume_text, self.extracted_skills)
         
         elif role_requirements:
-            self.extracted_skills = role_requirements    
-
+            self.extracted_skills = role_requirements
             self.analysis_result = self.semantic_skill_analysis(self.resume_text, role_requirements)
 
-            if self.analysis_result and "missing_skills" in self.analysis_result and self.analysis_result["missing_skills"]:
-                self.analyze_resume_weaknesses()
-        
-                self.analysis_result["detailed_weaknesses"] = self.resume_weaknesses
+        if self.analysis_result and "missing_skills" in self.analysis_result and self.analysis_result["missing_skills"]:
+            self.analyze_resume_weaknesses()
+            self.analysis_result["detailed_weaknesses"] = self.resume_weaknesses
+            
         return self.analysis_result
 
     def ask_question(self, question):
         """Ask a question about the resume"""
-        if not self.rag_vectorstore or not self.resume_text:
+        if not self.resume_text:
             return "Please analyze a resume first."
 
-        retriever = self.rag_vectorstore.as_retriever(
-            search_kwargs={"k": 3}
-        )
+        try:
+            context = self.find_relevant_context(question)
+            
+            prompt = f"""Based on this resume excerpt, answer the following question:
 
-        qa_chain = RetrievalQA.from_chain_type(
-            llm=ChatOpenAI(model="gpt-4o", api_key=self.api_key),
-            chain_type="stuff",
-            retriever=retriever,
-            return_source_documents=False,
-        )    
-        response = qa_chain.run(question)
-        return response
+Question: {question}
+
+Resume Excerpt:
+{context}
+
+Provide a clear, concise answer based only on the information in the resume.
+"""
+            
+            return self.provider.generate(prompt)
+        except Exception as e:
+            print(f"Error asking question: {e}")
+            return f"Error: {e}"
 
     def generate_interview_questions(self, question_types, difficulty, num_questions):
         """Generate personalized interview questions"""
         if not self.resume_text or not self.extracted_skills:
             return []
         try:
-            llm = ChatOpenAI(model="gpt-4o", api_key=self.api_key)
-
             context = f"""
-            Resume Content:
-            {self.resume_text[:2000]}...
+Resume Content:
+{self.resume_text[:2000]}...
 
-            Skills to focus on: {', '.join(self.extracted_skills)}
+Skills to focus on: {', '.join(self.extracted_skills)}
+Strengths: {', '.join(self.analysis_result.get('strengths', []))}
+Areas for improvement: {', '.join(self.analysis_result.get('missing_skills', []))}
+""" 
 
-            Strengths: {', '.join(self.analysis_result.get('strengths', []))}
-            Areas for improvement: {', '.join(self.analysis_result.get('missing_skills', []))}
-            """ 
+            prompt = f"""Generate {num_questions} personalized {difficulty.lower()} level interview questions for this candidate based on their resume and skills.
 
-            prompt = f"""
-            Generate {num_questions} personalized {difficulty.lower()} level
-            interview questions for this candidate
-            based on their resume and skills. Include only the following question
-            types: {', '.join(question_types)}.
+Include only these question types: {', '.join(question_types)}
 
-            for each question:
-            1. Clearly label the question type
-            2. Make the question specific to their background and skills
-            3. For coding questions, include a clear problem statement
+{context}
 
-            {context}
+For each question:
+1. Label the question type clearly
+2. Make it specific to their background
+3. For coding questions, include a clear problem statement
 
-            Format the response as a list of tuples with the question type and the
-            the question itself.
-            Each tuple should be in the format: ("Question Type", "Full Question Text")
-            """ 
+Format each question like this:
+Type: [Question Type]
+Question: [The actual question]
 
-            response = llm.invoke(prompt)
-            questions_text = response.content
+---
+"""
+
+            questions_text = self.provider.generate(prompt)
     
             questions = []
-            pattern = r'[("] ([^"]+) [",)\s]+[(",\s]+([^"]+) [")\s]+'
-            matches = re.findall(pattern, questions_text, re.DOTALL)
-
-            for match in matches:
-                if len(match) >= 2:
-                    question_type = match[0].strip()
-                    question = match[1].strip()
-
+            
+            # Parse the response
+            sections = questions_text.split('---')
+            for section in sections:
+                section = section.strip()
+                if not section:
+                    continue
+                
+                type_match = re.search(r'Type:\s*(.+)', section)
+                question_match = re.search(r'Question:\s*(.+)', section, re.DOTALL)
+                
+                if type_match and question_match:
+                    q_type = type_match.group(1).strip()
+                    question = question_match.group(1).strip()
+                    
                     for requested_type in question_types:
-                        if requested_type.lower() in question_type.lower():
+                        if requested_type.lower() in q_type.lower():
                             questions.append((requested_type, question))
                             break
 
-            if not questions:
-                lines = questions_text.split('\n')
-                current_type = None
-                current_question = ""
-
-                for line in lines:
-                    line = line.strip()
-                    if any(t.lower() in line.lower() for t in question_types) and not current_question:
-                        current_type = next((t for t in question_types if t.lower() in line.lower()), None)
-                        if ":" in line:
-                            current_question = line.split(":", 1)[1].strip()
-                    elif current_type and line:
-                        current_question += " " + line
-                    elif current_type and current_question:
-                        questions.append((current_type, current_question))
-                        current_type = None
-                        current_question = ""
-
-            questions = questions[:num_questions]            
-            return questions
+            return questions[:num_questions]
 
         except Exception as e:
             print(f"Error generating interview questions: {e}")
@@ -384,42 +483,40 @@ class ResumeAnalysisAgent:
             for area in improvement_areas:
                 if area == "Skills Highlighting" and self.resume_weaknesses:
                     skill_improvements = {
-                    "description": "Your resume needs to better highlight key skills that are important for the role.",
-                    "specific": []
-                }
+                        "description": "Your resume needs to better highlight key skills that are important for the role.",
+                        "specific": []
+                    }
                 
-                before_after_examples = {}
+                    before_after_examples = {}
                 
-                for weakness in self.resume_weaknesses:
-                    skill_name = weakness.get("skill", "")
-                    if "suggestions" in weakness and weakness["suggestions"]:
-                        for suggestion in weakness["suggestions"]:
-                            skill_improvements["specific"].append(f"**{skill_name}**: {suggestion}")
+                    for weakness in self.resume_weaknesses:
+                        skill_name = weakness.get("skill", "")
+                        if "suggestions" in weakness and weakness["suggestions"]:
+                            for suggestion in weakness["suggestions"]:
+                                skill_improvements["specific"].append(f"**{skill_name}**: {suggestion}")
             
-                    if "example" in weakness and weakness["example"]:
-                        resume_chunks = self.resume_text.split('\n\n')
-                        relevant_chunk = ""
+                        if "example" in weakness and weakness["example"]:
+                            resume_chunks = self.resume_text.split('\n\n')
+                            relevant_chunk = ""
                         
-                        for chunk in resume_chunks:
-                            if skill_name.lower() in chunk.lower() or "experience" in chunk.lower():
-                                relevant_chunk = chunk
-                                break
+                            for chunk in resume_chunks:
+                                if skill_name.lower() in chunk.lower() or "experience" in chunk.lower():
+                                    relevant_chunk = chunk
+                                    break
 
-                        if relevant_chunk:
-                            before_after_examples = {
-                                "before": relevant_chunk.strip(),
-                                "after": relevant_chunk.strip() + "\n" + weakness["example"]
-                            }
+                            if relevant_chunk:
+                                before_after_examples = {
+                                    "before": relevant_chunk.strip(),
+                                    "after": relevant_chunk.strip() + "\n" + weakness["example"]
+                                }
             
-                if before_after_examples:
-                    skill_improvements["before_after"] = before_after_examples
-                improvements["Skills Highlighting"] = skill_improvements
+                    if before_after_examples:
+                        skill_improvements["before_after"] = before_after_examples
+                    improvements["Skills Highlighting"] = skill_improvements
 
             remaining_areas = [area for area in improvement_areas if area not in improvements]
         
             if remaining_areas:
-                llm = ChatOpenAI(model="gpt-4o", api_key=self.api_key)
-                        
                 weaknesses_text = ""
                 if self.resume_weaknesses:
                     weaknesses_text = "Resume Weaknesses:\n" 
@@ -430,91 +527,63 @@ class ResumeAnalysisAgent:
                                 weaknesses_text += f"   - {sugg}\n" 
 
                 context = f"""
-                Resume Content:                
-                {self.resume_text}
-        
-                Skills to focus on: {', '.join(self.extracted_skills)}
-                Strengths: {', '.join(self.analysis_result.get('strengths', []))}
-                Areas for improvement: {', '.join(self.analysis_result.get('missing_skills', []))}
-                {weaknesses_text}
-        
-                Target role: {target_role if target_role else "Not specified"}
-                """
-                        
-                prompt = f"""
-                Provide detailed suggestions to improve this resume in the 
-                following areas: {', '.join(remaining_areas)}.
-            
-                {context}
-            
-                For each improvement area, provide:
-                1. A general description of what needs improvement
-                2. 3-5 specific actionable suggestions
-                3. Where relevant, provide a before/after example
-            
-                Format the response as a JSON object with improvement areas as keys, each containing:
-                - "description": general description
-                - "specific": list of specific suggestions
-                - "before_after": (where applicable) a dict with "before" and 
-                "after" examples
-            
-                Only include the requested improvement areas that aren't already 
-                covered.
-                Focus particularly on addressing the resume weaknesses identified.
-                """
-            
-                response = llm.invoke(prompt)
-            
-                ai_improvements = {}
-            
-                json_match = re.search(r'```(?:json)?\s*(\{[\s\S]+\})\s*```', response.content)
-            
-                if json_match:
-                    try:
-                        ai_improvements = json.loads(json_match.group(1))
-                        improvements.update(ai_improvements)
-                    except json.JSONDecodeError:
-                        pass
-            
-                if not ai_improvements:
-                    sections = response.content.split("##")
-                                    
-                    for section in sections:
-                        if not section.strip():
-                            continue
-                                        
-                        lines = section.strip().split("\n")
-                        area = None
-                                        
-                        for line in lines:
-                            if not area and line.strip():
-                                area = line.strip()
-                                improvements[area] = {
-                                    "description": "",
-                                    "specific": [],
-                                }
-                            
-                            elif area and "specific" in improvements[area]:
-                                if line.strip().startswith("- "):
-                                    improvements[area]["specific"].append(line.strip()[2:])
-                                elif not improvements[area]["description"]:
-                                    improvements[area]["description"] = line.strip()                    
+Resume Content:                
+{self.resume_text}
 
-                for area in improvement_areas:
-                    if area not in improvements:
-                        improvements[area] = {
-                            "description": f"Improvement needed in {area}.",
-                            "specific": ["Review and enhance this area."]
-                        }     
-            return improvements   
+Skills to focus on: {', '.join(self.extracted_skills) if self.extracted_skills else 'None'}
+Strengths: {', '.join(self.analysis_result.get('strengths', [])) if self.analysis_result else 'None'}
+Areas for improvement: {', '.join(self.analysis_result.get('missing_skills', [])) if self.analysis_result else 'None'}
+{weaknesses_text}
+
+Target role: {target_role if target_role else "Not specified"}
+"""
+                        
+                prompt = f"""Provide detailed suggestions to improve this resume in these areas: {', '.join(remaining_areas)}.
+
+{context}
+
+For each improvement area, provide:
+1. A general description of what needs improvement
+2. 3-5 specific actionable suggestions
+3. Where relevant, provide a before/after example
+
+Return as JSON (no markdown):
+{{
+  "Area Name": {{
+    "description": "...",
+    "specific": ["suggestion 1", "suggestion 2", ...],
+    "before_after": {{"before": "...", "after": "..."}}
+  }}
+}}
+"""
+            
+                content = self.provider.generate(prompt)
+            
+                # Remove markdown if present
+                content = re.sub(r'```json\s*|\s*```', '', content)
+            
+                try:
+                    ai_improvements = json.loads(content)
+                    improvements.update(ai_improvements)
+                except json.JSONDecodeError:
+                    # Fallback parsing
+                    pass
+
+            for area in improvement_areas:
+                if area not in improvements:
+                    improvements[area] = {
+                        "description": f"Improvement needed in {area}.",
+                        "specific": ["Review and enhance this area."]
+                    }
+                    
+            return improvements
 
         except Exception as e:
             print(f"Error generating resume improvements: {e}")
-            return {area: {"description": "Error generating improvements.",
-                    "specific": []} for area in improvement_areas}               
+            return {area: {"description": "Error generating improvements.", "specific": []} for area in improvement_areas}
 
     def get_improved_resume(self, target_role="", highlight_skills=""):
-        """Generate an improved version of the resume optimized for the job description"""
+        """Generate an improved version of the resume"""
         if not self.resume_text:
             return "Please upload and analyze a resume first."
     
@@ -536,7 +605,6 @@ class ResumeAnalysisAgent:
     
             if not skills_to_highlight and self.analysis_result:
                 skills_to_highlight = self.analysis_result.get('missing_skills', [])        
-    
                 skills_to_highlight.extend([
                     skill for skill in self.analysis_result.get('strengths', [])
                     if skill not in skills_to_highlight
@@ -553,20 +621,15 @@ class ResumeAnalysisAgent:
     
             if self.resume_weaknesses:
                 weakness_context = "Address these specific weaknesses:\n"
-    
                 for weakness in self.resume_weaknesses:
                     skill_name = weakness.get("skill", "")
                     weakness_context += f"- {skill_name}: {weakness.get('detail', '')}\n"
-    
                     if 'suggestions' in weakness and weakness['suggestions']:
                         weakness_context += "Suggested improvements:\n"
                         for suggestion in weakness['suggestions']:
                             weakness_context += f"* {suggestion}\n"
-    
                     if 'example' in weakness and weakness['example']:
                         improvement_examples += f"For {skill_name}: {weakness['example']}\n\n"
-    
-            llm = ChatOpenAI(model="gpt-4o", temperature=0.7, api_key=self.api_key)
     
             jd_context = ""
             if self.jd_text:
@@ -574,37 +637,32 @@ class ResumeAnalysisAgent:
             elif target_role:
                 jd_context = f"Target Role: {target_role}\n"
     
-            prompt = f"""
-            Rewrite and improve this resume to make it highly optimized for the target job.
-    
-            {jd_context}
-            Original Resume:
-            {self.resume_text}
-    
-            Skills to highlight (in order of priority):
-            {', '.join(skills_to_highlight)}
-    
-            {weakness_context}
-    
-            Here are some specific examples of improvements to include:
-            {improvement_examples}
-    
-            Please improve the resume by:
-            1. Adding strong, quantifiable bullet points for key skills
-            2. Highlighting the specified skills strategically for ATS scanning 
-            3. Addressing the weaknesses areas identified with the specific suggestions provided
-            4. Incorporating the example additions where relevant
-            5. Structuring the resume for clarity and impact
-            6. Using industry-standard terminology
-            7. Ensuring all relevant experience is properly showcased
-            8. Adding measurable outcomes and achievements
-    
-            Return only the improved resume text without any additional explanations.
-            Format the resume in a modern, clean style with clear section headings.
-            """
+            prompt = f"""Rewrite and improve this resume to make it highly optimized for the target job.
+
+{jd_context}
+
+Original Resume:
+{self.resume_text}
+
+Skills to highlight: {', '.join(skills_to_highlight)}
+
+{weakness_context}
+
+{improvement_examples}
+
+Please improve the resume by:
+1. Adding strong, quantifiable bullet points for key skills
+2. Highlighting the specified skills strategically for ATS scanning
+3. Addressing the weaknesses with specific suggestions
+4. Incorporating the example additions where relevant
+5. Structuring for clarity and impact
+6. Using industry-standard terminology
+7. Adding measurable outcomes and achievements
+
+Return ONLY the improved resume text, no explanations.
+"""
             
-            response = llm.invoke(prompt)
-            improved_resume = response.content.strip()
+            improved_resume = self.provider.generate(prompt).strip()
     
             with tempfile.NamedTemporaryFile(delete=False, suffix='.txt', mode='w', encoding='utf-8') as tmp:
                 tmp.write(improved_resume)
